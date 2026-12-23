@@ -25,6 +25,8 @@ type fieldInfo struct {
 	parent ast.NamedType
 }
 
+const maxValidationErrors = 100
+
 // DefaultOverlapPairLimit bounds overlap comparisons for an entire document.
 const DefaultOverlapPairLimit = 100_000
 
@@ -40,7 +42,8 @@ type context struct {
 	maxSelectionSetSize  int
 	overlapPairLimit     int
 	overlapPairsObserved int
-	overlapLimitHit      bool
+	errCount             int
+	aborted              bool
 }
 
 func (c *context) addErr(loc errors.Location, rule string, format string, a ...interface{}) {
@@ -48,11 +51,44 @@ func (c *context) addErr(loc errors.Location, rule string, format string, a ...i
 }
 
 func (c *context) addErrMultiLoc(locs []errors.Location, rule string, format string, a ...interface{}) {
+	if !c.reserveErr(locs[0]) {
+		return
+	}
 	c.errs = append(c.errs, &errors.QueryError{
 		Message:   fmt.Sprintf(format, a...),
 		Locations: locs,
 		Rule:      rule,
 	})
+}
+
+// reserveErr reports whether another error may be added, and aborts validation when it may not.
+func (c *context) reserveErr(loc errors.Location) bool {
+	if c.errCount < maxValidationErrors {
+		c.errCount++
+		return true
+	}
+	c.abort(loc, "MaxValidationErrors", "Too many validation errors, error limit reached. Validation aborted.")
+	return false
+}
+
+func (c *context) abort(loc errors.Location, rule string, message string) {
+	if c.aborted {
+		return
+	}
+	c.aborted = true
+	for _, op := range c.doc.Operations {
+		c.flushOpErrs(op)
+	}
+	c.errs = append(c.errs, &errors.QueryError{
+		Message:   message,
+		Locations: []errors.Location{loc},
+		Rule:      rule,
+	})
+}
+
+func (c *context) flushOpErrs(op *ast.OperationDefinition) {
+	c.errs = append(c.errs, c.opErrs[op]...)
+	delete(c.opErrs, op)
 }
 
 type opContext struct {
@@ -139,7 +175,7 @@ func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string
 		}
 
 		validateSelectionSet(opc, op.Selections, entryPoint)
-		if c.overlapLimitHit {
+		if c.aborted {
 			return c.errs
 		}
 
@@ -166,7 +202,7 @@ func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string
 		}
 
 		validateSelectionSet(opc, frag.Selections, t)
-		if c.overlapLimitHit {
+		if c.aborted {
 			return c.errs
 		}
 
@@ -182,7 +218,7 @@ func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string
 	}
 
 	for _, op := range doc.Operations {
-		c.errs = append(c.errs, c.opErrs[op]...)
+		c.flushOpErrs(op)
 
 		opUsedVars := c.usedVars[op]
 		for _, v := range op.Vars {
@@ -325,7 +361,7 @@ func validateSelectionSet(c *opContext, sels []ast.Selection, t ast.NamedType) {
 
 	for _, sel := range sels {
 		validateSelection(c, sel, t)
-		if c.overlapLimitHit {
+		if c.aborted {
 			return
 		}
 	}
@@ -345,7 +381,7 @@ func validateSelectionSet(c *opContext, sels []ast.Selection, t ast.NamedType) {
 		for _, group := range candidates {
 			for _, other := range group {
 				c.validateOverlap(other, sel, nil, nil)
-				if c.overlapLimitHit {
+				if c.aborted {
 					return
 				}
 			}
@@ -513,6 +549,9 @@ func detectFragmentCycle(c *context, sels []ast.Selection, fragVisited map[*ast.
 }
 
 func detectFragmentCycleSel(c *context, sel ast.Selection, fragVisited map[*ast.FragmentDefinition]struct{}, spreadPath []*ast.FragmentSpread, spreadPathIndex map[string]int) {
+	if c.aborted {
+		return
+	}
 	switch sel := sel.(type) {
 	case *ast.Field:
 		if sel.SelectionSet != nil {
@@ -563,12 +602,11 @@ func detectFragmentCycleSel(c *context, sel ast.Selection, fragVisited map[*ast.
 }
 
 func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[]errors.Location) {
-	if c.overlapLimitHit {
+	if c.aborted {
 		return
 	}
 	// Cached and identical pairs still cost work and can be revisited many times.
 	if c.overlapPairsObserved >= c.overlapPairLimit {
-		c.overlapLimitHit = true
 		var loc errors.Location
 		switch sel := a.(type) {
 		case *ast.Field:
@@ -578,7 +616,7 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 		case *ast.FragmentSpread:
 			loc = sel.Loc
 		}
-		c.addErr(loc, "OverlapValidationLimitExceeded", "Overlapping field validation aborted after examining %d pairs (limit %d). Consider restructuring the query or increasing the limit.", c.overlapPairsObserved, c.overlapPairLimit)
+		c.abort(loc, "OverlapValidationLimitExceeded", fmt.Sprintf("Overlapping field validation aborted after examining %d pairs (limit %d). Consider restructuring the query or increasing the limit.", c.overlapPairsObserved, c.overlapPairLimit))
 		return
 	}
 	c.overlapPairsObserved++
@@ -601,7 +639,7 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 				a, b = b, a
 			}
 			reasons2, locs2 := c.validateFieldOverlap(a, b)
-			if c.overlapLimitHit {
+			if c.aborted {
 				return
 			}
 			if len(reasons2) != 0 {
@@ -619,7 +657,7 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 		case *ast.InlineFragment:
 			for _, sel := range b.Selections {
 				c.validateOverlap(a, sel, reasons, locs)
-				if c.overlapLimitHit {
+				if c.aborted {
 					return
 				}
 			}
@@ -628,7 +666,7 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 			if frag := c.doc.Fragments.Get(b.Name.Name); frag != nil {
 				for _, sel := range frag.Selections {
 					c.validateOverlap(a, sel, reasons, locs)
-					if c.overlapLimitHit {
+					if c.aborted {
 						return
 					}
 				}
@@ -641,7 +679,7 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 	case *ast.InlineFragment:
 		for _, sel := range a.Selections {
 			c.validateOverlap(sel, b, reasons, locs)
-			if c.overlapLimitHit {
+			if c.aborted {
 				return
 			}
 		}
@@ -650,7 +688,7 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 		if frag := c.doc.Fragments.Get(a.Name.Name); frag != nil {
 			for _, sel := range frag.Selections {
 				c.validateOverlap(sel, b, reasons, locs)
-				if c.overlapLimitHit {
+				if c.aborted {
 					return
 				}
 			}
@@ -691,7 +729,7 @@ func (c *context) validateFieldOverlap(a, b *ast.Field) ([]string, []errors.Loca
 	for _, a2 := range a.SelectionSet {
 		for _, b2 := range b.SelectionSet {
 			c.validateOverlap(a2, b2, &reasons, &locs)
-			if c.overlapLimitHit {
+			if c.aborted {
 				return nil, nil
 			}
 		}
@@ -743,7 +781,7 @@ func unwrapType(t ast.Type) ast.NamedType {
 
 func resolveType(c *context, t ast.Type) ast.Type {
 	t2, err := common.ResolveType(t, c.schema.Resolve)
-	if err != nil {
+	if err != nil && c.reserveErr(err.Locations[0]) {
 		c.errs = append(c.errs, err)
 	}
 	return t2
@@ -840,8 +878,14 @@ func validateLiteral(c *opContext, l ast.Value) {
 		}
 	case *ast.Variable:
 		for _, op := range c.ops {
+			if c.aborted {
+				return
+			}
 			v := op.Vars.Get(l.Name)
 			if v == nil {
+				if !c.reserveErr(l.Loc) {
+					return
+				}
 				byOp := ""
 				if op.Name.Name != "" {
 					byOp = fmt.Sprintf(" by operation %q", op.Name.Name)

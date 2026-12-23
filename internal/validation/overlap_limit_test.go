@@ -23,8 +23,8 @@ func TestOverlapLimitStopsNestedComparisons(t *testing.T) {
 	c := newContext(nil, doc, 0, 0, 1)
 	c.validateOverlap(root.SelectionSet[0], root.SelectionSet[1], nil, nil)
 
-	if !c.overlapLimitHit || c.overlapPairsObserved != 1 || len(c.overlapValidated) != 2 {
-		t.Fatalf("limit hit=%v, comparisons=%d, cached pairs=%d", c.overlapLimitHit, c.overlapPairsObserved, len(c.overlapValidated))
+	if !c.aborted || c.overlapPairsObserved != 1 || len(c.overlapValidated) != 2 {
+		t.Fatalf("limit hit=%v, comparisons=%d, cached pairs=%d", c.aborted, c.overlapPairsObserved, len(c.overlapValidated))
 	}
 	if len(c.errs) != 1 || c.errs[0].Rule != "OverlapValidationLimitExceeded" {
 		t.Fatalf("expected overlap limit error, got %v", c.errs)
@@ -40,7 +40,7 @@ func TestOverlapLimitCountsRepeatedComparisons(t *testing.T) {
 	c := newContext(nil, doc, 0, 0, 1)
 	c.validateOverlap(a, b, nil, nil)
 	c.validateOverlap(a, b, nil, nil)
-	if !c.overlapLimitHit || c.overlapPairsObserved != 1 {
-		t.Fatalf("limit hit=%v, comparisons=%d", c.overlapLimitHit, c.overlapPairsObserved)
+	if !c.aborted || c.overlapPairsObserved != 1 {
+		t.Fatalf("limit hit=%v, comparisons=%d", c.aborted, c.overlapPairsObserved)
 	}
 }
