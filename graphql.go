@@ -310,12 +310,22 @@ func (s *Schema) Validate(queryString string) []*errors.QueryError {
 
 // ValidateWithVariables validates the given query with the schema and the input variables.
 func (s *Schema) ValidateWithVariables(queryString string, variables map[string]interface{}) []*errors.QueryError {
+	if err := s.checkQueryLength(queryString); err != nil {
+		return []*errors.QueryError{err}
+	}
 	doc, qErr := query.Parse(queryString)
 	if qErr != nil {
 		return []*errors.QueryError{qErr}
 	}
 
 	return validation.Validate(s.schema, doc, variables, s.maxDepth, s.maxSelectionSetSize, s.overlapPairLimit)
+}
+
+func (s *Schema) checkQueryLength(queryString string) *errors.QueryError {
+	if s.maxQueryLength > 0 && len(queryString) > s.maxQueryLength {
+		return errors.Errorf("query length %d exceeds the maximum allowed query length of %d bytes", len(queryString), s.maxQueryLength)
+	}
+	return nil
 }
 
 // Exec executes the given query with the schema's resolver. It panics if the schema was created
@@ -344,8 +354,8 @@ func (s *Schema) parallelism(ctx context.Context) int {
 }
 
 func (s *Schema) exec(ctx context.Context, queryString string, operationName string, variables map[string]interface{}, res *resolvable.Schema, parallelism int) *Response {
-	if s.maxQueryLength > 0 && len(queryString) > s.maxQueryLength {
-		return &Response{Errors: []*errors.QueryError{errors.Errorf("query length %d exceeds the maximum allowed query length of %d bytes", len(queryString), s.maxQueryLength)}}
+	if err := s.checkQueryLength(queryString); err != nil {
+		return &Response{Errors: []*errors.QueryError{err}}
 	}
 	doc, qErr := query.Parse(queryString)
 	if qErr != nil {
