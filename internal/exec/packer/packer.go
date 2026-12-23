@@ -359,16 +359,18 @@ func unmarshalInput(typ reflect.Type, input interface{}) (interface{}, error) {
 			}
 			return int32(input), nil
 		case float64:
-			coerced := int32(input)
-			if input < math.MinInt32 || input > math.MaxInt32 || float64(coerced) != input {
+			n := int64(input)
+			if n < math.MinInt32 || n > math.MaxInt32 || float64(n) != input {
 				return nil, fmt.Errorf("not a 32-bit integer")
 			}
-			return coerced, nil
+			return int32(n), nil
 		}
 
 	case reflect.Float64:
 		switch input := input.(type) {
 		case int32:
+			return float64(input), nil
+		case int64:
 			return float64(input), nil
 		case int:
 			return float64(input), nil
