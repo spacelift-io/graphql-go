@@ -25,16 +25,22 @@ type fieldInfo struct {
 	parent ast.NamedType
 }
 
+// DefaultOverlapPairLimit bounds overlap comparisons for an entire document.
+const DefaultOverlapPairLimit = 100_000
+
 type context struct {
-	schema              *ast.Schema
-	doc                 *ast.ExecutableDefinition
-	errs                []*errors.QueryError
-	opErrs              map[*ast.OperationDefinition][]*errors.QueryError
-	usedVars            map[*ast.OperationDefinition]varSet
-	fieldMap            map[*ast.Field]fieldInfo
-	overlapValidated    map[selectionPair]struct{}
-	maxDepth            int
-	maxSelectionSetSize int
+	schema               *ast.Schema
+	doc                  *ast.ExecutableDefinition
+	errs                 []*errors.QueryError
+	opErrs               map[*ast.OperationDefinition][]*errors.QueryError
+	usedVars             map[*ast.OperationDefinition]varSet
+	fieldMap             map[*ast.Field]fieldInfo
+	overlapValidated     map[selectionPair]struct{}
+	maxDepth             int
+	maxSelectionSetSize  int
+	overlapPairLimit     int
+	overlapPairsObserved int
+	overlapLimitHit      bool
 }
 
 func (c *context) addErr(loc errors.Location, rule string, format string, a ...interface{}) {
@@ -54,7 +60,10 @@ type opContext struct {
 	ops []*ast.OperationDefinition
 }
 
-func newContext(s *ast.Schema, doc *ast.ExecutableDefinition, maxDepth int, maxSelectionSetSize int) *context {
+func newContext(s *ast.Schema, doc *ast.ExecutableDefinition, maxDepth int, maxSelectionSetSize int, overlapPairLimit int) *context {
+	if overlapPairLimit <= 0 {
+		overlapPairLimit = DefaultOverlapPairLimit
+	}
 	return &context{
 		schema:              s,
 		doc:                 doc,
@@ -64,11 +73,12 @@ func newContext(s *ast.Schema, doc *ast.ExecutableDefinition, maxDepth int, maxS
 		overlapValidated:    make(map[selectionPair]struct{}),
 		maxDepth:            maxDepth,
 		maxSelectionSetSize: maxSelectionSetSize,
+		overlapPairLimit:    overlapPairLimit,
 	}
 }
 
-func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string]interface{}, maxDepth int, maxSelectionSetSize int) []*errors.QueryError {
-	c := newContext(s, doc, maxDepth, maxSelectionSetSize)
+func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string]interface{}, maxDepth int, maxSelectionSetSize int, overlapPairLimit int) []*errors.QueryError {
+	c := newContext(s, doc, maxDepth, maxSelectionSetSize, overlapPairLimit)
 
 	opNames := make(nameSet)
 	fragUsedBy := make(map[*ast.FragmentDefinition][]*ast.OperationDefinition)
@@ -129,6 +139,9 @@ func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string
 		}
 
 		validateSelectionSet(opc, op.Selections, entryPoint)
+		if c.overlapLimitHit {
+			return c.errs
+		}
 
 		fragUsed := make(map[*ast.FragmentDefinition]struct{})
 		markUsedFragments(c, op.Selections, fragUsed)
@@ -153,6 +166,9 @@ func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string
 		}
 
 		validateSelectionSet(opc, frag.Selections, t)
+		if c.overlapLimitHit {
+			return c.errs
+		}
 
 		if _, ok := fragVisited[frag]; !ok {
 			detectFragmentCycle(c, frag.Selections, fragVisited, nil, map[string]int{frag.Name.Name: 0})
@@ -309,11 +325,30 @@ func validateSelectionSet(c *opContext, sels []ast.Selection, t ast.NamedType) {
 
 	for _, sel := range sels {
 		validateSelection(c, sel, t)
+		if c.overlapLimitHit {
+			return
+		}
 	}
 
-	for i, a := range sels {
-		for _, b := range sels[i+1:] {
-			c.validateOverlap(a, b, nil, nil)
+	// Fields can only conflict when they share a response name, but a fragment can select any name.
+	fieldsByName := make(map[string][]ast.Selection)
+	var fragments []ast.Selection
+	for i, sel := range sels {
+		candidates := [][]ast.Selection{sels[:i]}
+		if f, ok := sel.(*ast.Field); ok {
+			name := f.Alias.Name
+			candidates = [][]ast.Selection{fieldsByName[name], fragments}
+			fieldsByName[name] = append(fieldsByName[name], sel)
+		} else {
+			fragments = append(fragments, sel)
+		}
+		for _, group := range candidates {
+			for _, other := range group {
+				c.validateOverlap(other, sel, nil, nil)
+				if c.overlapLimitHit {
+					return
+				}
+			}
 		}
 	}
 }
@@ -528,6 +563,26 @@ func detectFragmentCycleSel(c *context, sel ast.Selection, fragVisited map[*ast.
 }
 
 func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[]errors.Location) {
+	if c.overlapLimitHit {
+		return
+	}
+	// Cached and identical pairs still cost work and can be revisited many times.
+	if c.overlapPairsObserved >= c.overlapPairLimit {
+		c.overlapLimitHit = true
+		var loc errors.Location
+		switch sel := a.(type) {
+		case *ast.Field:
+			loc = sel.Alias.Loc
+		case *ast.InlineFragment:
+			loc = sel.Loc
+		case *ast.FragmentSpread:
+			loc = sel.Loc
+		}
+		c.addErr(loc, "OverlapValidationLimitExceeded", "Overlapping field validation aborted after examining %d pairs (limit %d). Consider restructuring the query or increasing the limit.", c.overlapPairsObserved, c.overlapPairLimit)
+		return
+	}
+	c.overlapPairsObserved++
+
 	if a == b {
 		return
 	}
@@ -545,7 +600,11 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 			if b.Alias.Loc.Before(a.Alias.Loc) {
 				a, b = b, a
 			}
-			if reasons2, locs2 := c.validateFieldOverlap(a, b); len(reasons2) != 0 {
+			reasons2, locs2 := c.validateFieldOverlap(a, b)
+			if c.overlapLimitHit {
+				return
+			}
+			if len(reasons2) != 0 {
 				locs2 = append(locs2, a.Alias.Loc, b.Alias.Loc)
 				if reasons == nil {
 					c.addErrMultiLoc(locs2, "OverlappingFieldsCanBeMerged", "Fields %q conflict because %s. Use different aliases on the fields to fetch both if this was intentional.", a.Alias.Name, strings.Join(reasons2, " and "))
@@ -560,12 +619,18 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 		case *ast.InlineFragment:
 			for _, sel := range b.Selections {
 				c.validateOverlap(a, sel, reasons, locs)
+				if c.overlapLimitHit {
+					return
+				}
 			}
 
 		case *ast.FragmentSpread:
 			if frag := c.doc.Fragments.Get(b.Name.Name); frag != nil {
 				for _, sel := range frag.Selections {
 					c.validateOverlap(a, sel, reasons, locs)
+					if c.overlapLimitHit {
+						return
+					}
 				}
 			}
 
@@ -576,12 +641,18 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 	case *ast.InlineFragment:
 		for _, sel := range a.Selections {
 			c.validateOverlap(sel, b, reasons, locs)
+			if c.overlapLimitHit {
+				return
+			}
 		}
 
 	case *ast.FragmentSpread:
 		if frag := c.doc.Fragments.Get(a.Name.Name); frag != nil {
 			for _, sel := range frag.Selections {
 				c.validateOverlap(sel, b, reasons, locs)
+				if c.overlapLimitHit {
+					return
+				}
 			}
 		}
 
@@ -620,6 +691,9 @@ func (c *context) validateFieldOverlap(a, b *ast.Field) ([]string, []errors.Loca
 	for _, a2 := range a.SelectionSet {
 		for _, b2 := range b.SelectionSet {
 			c.validateOverlap(a2, b2, &reasons, &locs)
+			if c.overlapLimitHit {
+				return nil, nil
+			}
 		}
 	}
 	return reasons, locs
