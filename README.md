@@ -151,6 +151,8 @@ schema := graphql.MustParseSchema(sdl, &RootResolver{}, nil)
 - `UseStringDescriptions()` enables the usage of double quoted and triple quoted. When this is not enabled, comments are parsed as descriptions instead.
 - `UseFieldResolvers()` specifies whether to use struct field resolvers.
 - `MaxDepth(n int)` specifies the maximum field nesting depth in a query. The default is 0 which disables max depth checking.
+- `OverlapValidationLimit(n int)` specifies the maximum number of selection pairs compared while validating a document. The default is 100,000.
+- `MaxSelections(n int)` specifies the maximum number of selections an operation can expand to once its fragments are resolved. The default is 100,000.
 - `MaxParallelism(n int)` specifies the maximum number of resolvers per request allowed to run in parallel. The default is 10.
 - `MaxParallelismFunc(fn func(ctx context.Context) int)` specifies a function that is called once per request and returns that limit for the request. A result below 1 falls back to the value set by `MaxParallelism`.
 - `Tracer(tracer trace.Tracer)` is used to trace queries and fields. It defaults to `noop.Tracer`.
