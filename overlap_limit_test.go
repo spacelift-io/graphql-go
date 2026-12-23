@@ -24,6 +24,7 @@ func TestOverlapValidationLimit(t *testing.T) {
 		{name: "at limit", opts: []graphql.SchemaOpt{graphql.OverlapValidationLimit(3)}, query: "{ root { id id id } }"},
 		{name: "above limit", opts: []graphql.SchemaOpt{graphql.OverlapValidationLimit(2)}, query: "{ root { id id id } }", exceeded: true},
 		{name: "different response names are not compared", opts: []graphql.SchemaOpt{graphql.OverlapValidationLimit(1)}, query: "{ root { a: id b: id c: id d: name } }"},
+		{name: "different response names in repeated fields are not compared", opts: []graphql.SchemaOpt{graphql.OverlapValidationLimit(3)}, query: "{ root { a: id b: id } root { a: id b: id } }"},
 		{name: "inline fragments", opts: []graphql.SchemaOpt{graphql.OverlapValidationLimit(3)}, query: "{ root { ... { id name } ... { id name } } }", exceeded: true},
 		{name: "fragment definition", opts: []graphql.SchemaOpt{graphql.OverlapValidationLimit(1)}, query: "{ root { ...F } } fragment F on Thing { id id id }", exceeded: true},
 		{name: "shared across operations", opts: []graphql.SchemaOpt{graphql.OverlapValidationLimit(1)}, query: "query A { root { id id } } query B { root { id id } }", exceeded: true},

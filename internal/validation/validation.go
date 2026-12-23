@@ -732,13 +732,32 @@ func (c *context) validateFieldOverlap(a, b *ast.Field) ([]string, []errors.Loca
 		}
 	}
 
+	if len(a.SelectionSet) == 0 || len(b.SelectionSet) == 0 {
+		return nil, nil
+	}
+
 	var reasons []string
 	var locs []errors.Location
+	bFieldsByName := make(map[string][]ast.Selection)
+	var bFragments []ast.Selection
+	for _, b2 := range b.SelectionSet {
+		if f, ok := b2.(*ast.Field); ok {
+			bFieldsByName[f.Alias.Name] = append(bFieldsByName[f.Alias.Name], b2)
+		} else {
+			bFragments = append(bFragments, b2)
+		}
+	}
 	for _, a2 := range a.SelectionSet {
-		for _, b2 := range b.SelectionSet {
-			c.validateOverlap(a2, b2, &reasons, &locs)
-			if c.aborted {
-				return nil, nil
+		candidates := [][]ast.Selection{b.SelectionSet}
+		if f, ok := a2.(*ast.Field); ok {
+			candidates = [][]ast.Selection{bFieldsByName[f.Alias.Name], bFragments}
+		}
+		for _, group := range candidates {
+			for _, b2 := range group {
+				c.validateOverlap(a2, b2, &reasons, &locs)
+				if c.aborted {
+					return nil, nil
+				}
 			}
 		}
 	}
