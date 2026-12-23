@@ -49,6 +49,22 @@ func TestMaxSelections(t *testing.T) {
 	}
 }
 
+func TestSelectionErrorLimit(t *testing.T) {
+	s := graphql.MustParseSchema("schema { query: Query } type Query { hello: String! }", &helloWorldResolver1{})
+	vars := map[string]interface{}{"v": "invalid"}
+
+	for _, tc := range []struct{ fields, errs int }{{20, 20}, {21, 1}} {
+		q := "query($v: Boolean!) {"
+		for i := 0; i < tc.fields; i++ {
+			q += fmt.Sprintf(" a%d: hello @include(if: $v)", i)
+		}
+		resp := s.Exec(context.Background(), q+" }", "", vars)
+		if len(resp.Errors) != tc.errs {
+			t.Fatalf("%d fields: expected %d errors, got %d", tc.fields, tc.errs, len(resp.Errors))
+		}
+	}
+}
+
 func TestMaxSelectionsSubscription(t *testing.T) {
 	const sdl = `
 		schema { query: Query subscription: Subscription }
