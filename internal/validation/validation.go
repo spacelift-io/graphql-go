@@ -897,7 +897,6 @@ func validateLiteral(c *opContext, l ast.Value) {
 				})
 				continue
 			}
-			validateValueType(c, l, resolveType(c.context, v.Type))
 			c.usedVars[op][v] = struct{}{}
 		}
 	}
