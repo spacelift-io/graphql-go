@@ -96,6 +96,9 @@ func parseFragment(l *common.Lexer) *ast.FragmentDefinition {
 }
 
 func parseSelectionSet(l *common.Lexer) []ast.Selection {
+	l.Descend()
+	defer l.Ascend()
+
 	const maxRepeatedTokens = 20 // Prevent DDoS attacks with repeated fields like "a a a a..."
 
 	var sels []ast.Selection
