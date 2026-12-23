@@ -291,12 +291,19 @@ func validateValue(c *opContext, v *ast.InputValueDefinition, val interface{}, t
 	}
 }
 
+// fragmentDepth identifies a fragment spread at a given depth.
+type fragmentDepth struct {
+	frag  *ast.FragmentDefinition
+	depth int
+}
+
 // validates the query doesn't go deeper than maxDepth (if set). Returns whether
 // or not query validated max depth to avoid excessive recursion.
 //
-// The visited map is necessary to ensure that max depth validation does not get stuck in cyclical
-// fragment spreads.
-func validateMaxDepth(c *opContext, sels []ast.Selection, visited map[*ast.FragmentDefinition]struct{}, depth int) bool {
+// The visited map records each fragment together with the depth it was spread at, because its fields
+// end up at a different depth for each one. It also stops cyclical fragment spreads. Each fragment is
+// walked at most maxDepth+1 times.
+func validateMaxDepth(c *opContext, sels []ast.Selection, visited map[fragmentDepth]struct{}, depth int) bool {
 	// maxDepth checking is turned off when maxDepth is 0
 	if c.maxDepth == 0 {
 		return false
@@ -304,7 +311,7 @@ func validateMaxDepth(c *opContext, sels []ast.Selection, visited map[*ast.Fragm
 
 	exceededMaxDepth := false
 	if visited == nil {
-		visited = map[*ast.FragmentDefinition]struct{}{}
+		visited = map[fragmentDepth]struct{}{}
 	}
 
 	for _, sel := range sels {
@@ -330,11 +337,12 @@ func validateMaxDepth(c *opContext, sels []ast.Selection, visited map[*ast.Fragm
 				continue
 			}
 
-			if _, ok := visited[frag]; ok {
-				// we've already seen this fragment, don't check depth again.
+			key := fragmentDepth{frag: frag, depth: depth}
+			if _, ok := visited[key]; ok {
+				// we've already checked this fragment at this depth.
 				continue
 			}
-			visited[frag] = struct{}{}
+			visited[key] = struct{}{}
 
 			// Depth is not incremented because fragments have the same depth as surrounding fields
 			exceededMaxDepth = exceededMaxDepth || validateMaxDepth(c, frag.Selections, visited, depth)
