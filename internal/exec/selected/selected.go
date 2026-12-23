@@ -260,7 +260,6 @@ func applyFragment(r *Request, s *resolvable.Schema, e *resolvable.Object, frag 
 		if ok && len(face.PossibleTypes) > 0 {
 			sels := []Selection{}
 			for _, t := range face.PossibleTypes {
-				r.countSelection()
 				if t.Name == e.Name {
 					return applySelectionSet(r, s, e, frag.Selections)
 				}
