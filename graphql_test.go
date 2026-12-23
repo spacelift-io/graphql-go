@@ -5300,6 +5300,40 @@ func TestMaxQueryLength(t *testing.T) {
 	})
 }
 
+type largeIntegerResolver struct{}
+
+func (*largeIntegerResolver) Echo(args struct{ N float64 }) float64 { return args.N }
+func (*largeIntegerResolver) Nullable(args struct{ N graphql.NullFloat }) *float64 {
+	return args.N.Value
+}
+func (*largeIntegerResolver) Time(args struct{ T graphql.Time }) graphql.Time {
+	return graphql.Time{Time: args.T.UTC()}
+}
+
+func TestLargeIntegerLiterals(t *testing.T) {
+	schema := graphql.MustParseSchema(`
+		scalar Time
+		type Query { echo(n: Float!): Float! nullable(n: Float): Float time(t: Time!): Time! }
+	`, &largeIntegerResolver{})
+	gqltesting.RunTest(t, &gqltesting.Test{
+		Schema: schema,
+		Query: `
+			query ($n: Float = 2147483648) {
+				echo(n: 2147483648)
+				fromDefault: echo(n: $n)
+				...on Query { echo(n: 2147483648) }
+				nullable(n: 2147483648)
+				above64Bits: echo(n: 100000000000000000000)
+				time(t: 1609459200000000000)
+			}
+		`,
+		ExpectedResult: `{"echo": 2147483648, "fromDefault": 2147483648, "nullable": 2147483648, "above64Bits": 100000000000000000000, "time": "2021-01-01T00:00:00Z"}`,
+	})
+	if errs := schema.Validate(`{ echo(n: 9007199254740992) ...on Query { echo(n: 9007199254740993) } }`); len(errs) != 1 {
+		t.Fatalf("expected a conflict between different integers, got: %v", errs)
+	}
+}
+
 func TestQueryService(t *testing.T) {
 	t.Parallel()
 
