@@ -547,6 +547,16 @@ func (r *subscriptionsPanicInResolver) OnPanic() <-chan string {
 	panic("subscriptionsPanicInResolver")
 }
 
+func TestSchemaSubscribe_MaxQueryLength(t *testing.T) {
+	gqltesting.RunSubscribe(t, &gqltesting.TestSubscription{
+		Schema: graphql.MustParseSchema(schema, &rootResolver{}, graphql.MaxQueryLength(25)),
+		Query:  `subscription { helloSaid { msg } }`,
+		ExpectedResults: []gqltesting.TestResponse{
+			{Errors: []*qerrors.QueryError{{Message: "query length 34 exceeds the maximum allowed query length of 25 bytes"}}},
+		},
+	})
+}
+
 func TestSchemaSubscribe_PanicInResolver(t *testing.T) {
 	r := &struct {
 		*subscriptionsPanicInResolver
