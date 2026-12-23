@@ -33,6 +33,7 @@ const DefaultOverlapPairLimit = 100_000
 type context struct {
 	schema               *ast.Schema
 	doc                  *ast.ExecutableDefinition
+	fragments            map[string]*ast.FragmentDefinition
 	errs                 []*errors.QueryError
 	opErrs               map[*ast.OperationDefinition][]*errors.QueryError
 	usedVars             map[*ast.OperationDefinition]varSet
@@ -100,9 +101,16 @@ func newContext(s *ast.Schema, doc *ast.ExecutableDefinition, maxDepth int, maxS
 	if overlapPairLimit <= 0 {
 		overlapPairLimit = DefaultOverlapPairLimit
 	}
+	fragments := make(map[string]*ast.FragmentDefinition, len(doc.Fragments))
+	for _, frag := range doc.Fragments {
+		if _, ok := fragments[frag.Name.Name]; !ok {
+			fragments[frag.Name.Name] = frag
+		}
+	}
 	return &context{
 		schema:              s,
 		doc:                 doc,
+		fragments:           fragments,
 		opErrs:              make(map[*ast.OperationDefinition][]*errors.QueryError),
 		usedVars:            make(map[*ast.OperationDefinition]varSet),
 		fieldMap:            make(map[*ast.Field]fieldInfo),
@@ -319,7 +327,7 @@ func validateMaxDepth(c *opContext, sels []ast.Selection, visited map[*ast.Fragm
 			exceededMaxDepth = exceededMaxDepth || validateMaxDepth(c, sel.Selections, visited, depth)
 		case *ast.FragmentSpread:
 			// Depth is not checked because fragments resolve to other fields which are checked.
-			frag := c.doc.Fragments.Get(sel.Name.Name)
+			frag := c.fragments[sel.Name.Name]
 			if frag == nil {
 				// In case of unknown fragment (invalid request), ignore max depth evaluation
 				c.addErr(sel.Loc, "MaxDepthEvaluationError", "Unknown fragment %q. Unable to evaluate depth.", sel.Name.Name)
@@ -473,7 +481,7 @@ func validateSelection(c *opContext, sel ast.Selection, t ast.NamedType) {
 
 	case *ast.FragmentSpread:
 		validateDirectives(c, "FRAGMENT_SPREAD", sel.Directives)
-		frag := c.doc.Fragments.Get(sel.Name.Name)
+		frag := c.fragments[sel.Name.Name]
 		if frag == nil {
 			c.addErr(sel.Name.Loc, "KnownFragmentNames", "Unknown fragment %q.", sel.Name.Name)
 			return
@@ -524,7 +532,7 @@ func markUsedFragments(c *context, sels []ast.Selection, fragUsed map[*ast.Fragm
 			markUsedFragments(c, sel.Selections, fragUsed)
 
 		case *ast.FragmentSpread:
-			frag := c.doc.Fragments.Get(sel.Name.Name)
+			frag := c.fragments[sel.Name.Name]
 			if frag == nil {
 				return
 			}
@@ -562,7 +570,7 @@ func detectFragmentCycleSel(c *context, sel ast.Selection, fragVisited map[*ast.
 		detectFragmentCycle(c, sel.Selections, fragVisited, spreadPath, spreadPathIndex)
 
 	case *ast.FragmentSpread:
-		frag := c.doc.Fragments.Get(sel.Name.Name)
+		frag := c.fragments[sel.Name.Name]
 		if frag == nil {
 			return
 		}
@@ -663,7 +671,7 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 			}
 
 		case *ast.FragmentSpread:
-			if frag := c.doc.Fragments.Get(b.Name.Name); frag != nil {
+			if frag := c.fragments[b.Name.Name]; frag != nil {
 				for _, sel := range frag.Selections {
 					c.validateOverlap(a, sel, reasons, locs)
 					if c.aborted {
@@ -685,7 +693,7 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 		}
 
 	case *ast.FragmentSpread:
-		if frag := c.doc.Fragments.Get(a.Name.Name); frag != nil {
+		if frag := c.fragments[a.Name.Name]; frag != nil {
 			for _, sel := range frag.Selections {
 				c.validateOverlap(sel, b, reasons, locs)
 				if c.aborted {
