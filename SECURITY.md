@@ -13,7 +13,7 @@ We always try to maintain the library secure and suggest our users to upgrade to
 If you are using the `graphql.MaxDepth` schema option, make sure that you upgrade to version v1.3.0 or higher due to a bug causing security vulnerability in earlier versions.
 
 ## Default limits
-`graphql.OverlapValidationLimit` is on by default, at 100,000. Zero and negative values select the default.
+`graphql.OverlapValidationLimit` and `graphql.MaxSelections` are on by default, at 100,000 each. Zero and negative values select the default.
 
 ## Reporting a Vulnerability
 

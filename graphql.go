@@ -86,6 +86,7 @@ type Schema struct {
 	maxDepth                 int
 	maxSelectionSetSize      int
 	overlapPairLimit         int
+	maxSelections            int
 	maxParallelism           int
 	maxParallelismFunc       func(ctx context.Context) int
 	rateLimiter              ratelimit.RateLimiter
@@ -179,6 +180,19 @@ func MaxQueryLength(n int) SchemaOpt {
 func OverlapValidationLimit(n int) SchemaOpt {
 	return func(s *Schema) {
 		s.overlapPairLimit = n
+	}
+}
+
+// ErrTooManySelections is wrapped by the query error returned when an operation expands
+// to more selections than allowed by MaxSelections. Use errors.Is to detect it.
+var ErrTooManySelections = selected.ErrTooManySelections
+
+// MaxSelections specifies the maximum number of selections an operation may expand to
+// after fragment spreads are resolved. The default is 100000. Zero and negative values
+// select the default; use a very large value such as math.MaxInt for effectively no limit.
+func MaxSelections(n int) SchemaOpt {
+	return func(s *Schema) {
+		s.maxSelections = n
 	}
 }
 
@@ -382,6 +396,7 @@ func (s *Schema) exec(ctx context.Context, queryString string, operationName str
 			Vars:               variables,
 			Schema:             s.schema,
 			AllowIntrospection: s.allowIntrospection == nil || s.allowIntrospection(ctx), // allow introspection by default, i.e. when allowIntrospection is nil
+			MaxSelections:      s.maxSelections,
 		},
 		Limiter:      make(chan struct{}, parallelism),
 		Tracer:       s.tracer,
