@@ -85,6 +85,7 @@ type Schema struct {
 	maxQueryLength           int
 	maxDepth                 int
 	maxSelectionSetSize      int
+	overlapPairLimit         int
 	maxParallelism           int
 	maxParallelismFunc       func(ctx context.Context) int
 	rateLimiter              ratelimit.RateLimiter
@@ -167,6 +168,17 @@ func MaxParallelismFunc(fn func(ctx context.Context) int) SchemaOpt {
 func MaxQueryLength(n int) SchemaOpt {
 	return func(s *Schema) {
 		s.maxQueryLength = n
+	}
+}
+
+// OverlapValidationLimit caps the number of overlapping selection pair comparisons during
+// validation of an entire document, including fragments and repeated comparisons. The default
+// is 100000. Zero and negative values select the default; use a very large value such as
+// math.MaxInt for effectively no limit. When the limit is exceeded, validation aborts with
+// an OverlapValidationLimitExceeded error.
+func OverlapValidationLimit(n int) SchemaOpt {
+	return func(s *Schema) {
+		s.overlapPairLimit = n
 	}
 }
 
@@ -289,7 +301,7 @@ func (s *Schema) ValidateWithVariables(queryString string, variables map[string]
 		return []*errors.QueryError{qErr}
 	}
 
-	return validation.Validate(s.schema, doc, variables, s.maxDepth, s.maxSelectionSetSize)
+	return validation.Validate(s.schema, doc, variables, s.maxDepth, s.maxSelectionSetSize, s.overlapPairLimit)
 }
 
 // Exec executes the given query with the schema's resolver. It panics if the schema was created
@@ -327,7 +339,7 @@ func (s *Schema) exec(ctx context.Context, queryString string, operationName str
 	}
 
 	validationFinish := s.validationTracer.TraceValidation(ctx)
-	errs := validation.Validate(s.schema, doc, variables, s.maxDepth, s.maxSelectionSetSize)
+	errs := validation.Validate(s.schema, doc, variables, s.maxDepth, s.maxSelectionSetSize, s.overlapPairLimit)
 	validationFinish(errs)
 	if len(errs) != 0 {
 		return &Response{Errors: errs}
