@@ -25,6 +25,8 @@ type fieldInfo struct {
 	parent ast.NamedType
 }
 
+const maxValidationErrors = 100
+
 type context struct {
 	schema              *ast.Schema
 	doc                 *ast.ExecutableDefinition
@@ -36,6 +38,8 @@ type context struct {
 	overlapValidated    map[selectionPair]struct{}
 	maxDepth            int
 	maxSelectionSetSize int
+	errCount            int
+	aborted             bool
 }
 
 func (c *context) addErr(loc errors.Location, rule string, format string, a ...interface{}) {
@@ -43,11 +47,38 @@ func (c *context) addErr(loc errors.Location, rule string, format string, a ...i
 }
 
 func (c *context) addErrMultiLoc(locs []errors.Location, rule string, format string, a ...interface{}) {
+	c.countErr(locs[0])
 	c.errs = append(c.errs, &errors.QueryError{
 		Message:   fmt.Sprintf(format, a...),
 		Locations: locs,
 		Rule:      rule,
 	})
+}
+
+func (c *context) countErr(loc errors.Location) {
+	if c.errCount >= maxValidationErrors {
+		c.abort(loc, "MaxValidationErrors", "Too many validation errors, error limit reached. Validation aborted.")
+	}
+	c.errCount++
+}
+
+// abort adds a last error and unwinds to Validate, which returns the errors found so far.
+func (c *context) abort(loc errors.Location, rule string, message string) {
+	c.aborted = true
+	for _, op := range c.doc.Operations {
+		c.flushOpErrs(op)
+	}
+	c.errs = append(c.errs, &errors.QueryError{
+		Message:   message,
+		Locations: []errors.Location{loc},
+		Rule:      rule,
+	})
+	panic(rule)
+}
+
+func (c *context) flushOpErrs(op *ast.OperationDefinition) {
+	c.errs = append(c.errs, c.opErrs[op]...)
+	delete(c.opErrs, op)
 }
 
 type opContext struct {
@@ -75,8 +106,14 @@ func newContext(s *ast.Schema, doc *ast.ExecutableDefinition, maxDepth int, maxS
 	}
 }
 
-func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string]interface{}, maxDepth int, maxSelectionSetSize int) []*errors.QueryError {
+func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string]interface{}, maxDepth int, maxSelectionSetSize int) (errs []*errors.QueryError) {
 	c := newContext(s, doc, maxDepth, maxSelectionSetSize)
+	defer func() {
+		if c.aborted {
+			recover()
+			errs = c.errs
+		}
+	}()
 
 	opNames := make(nameSet)
 	fragUsedBy := make(map[*ast.FragmentDefinition][]*ast.OperationDefinition)
@@ -174,7 +211,7 @@ func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string
 	}
 
 	for _, op := range doc.Operations {
-		c.errs = append(c.errs, c.opErrs[op]...)
+		c.flushOpErrs(op)
 
 		opUsedVars := c.usedVars[op]
 		for _, v := range op.Vars {
@@ -678,6 +715,7 @@ func unwrapType(t ast.Type) ast.NamedType {
 func resolveType(c *context, t ast.Type) ast.Type {
 	t2, err := common.ResolveType(t, c.schema.Resolve)
 	if err != nil {
+		c.countErr(err.Locations[0])
 		c.errs = append(c.errs, err)
 	}
 	return t2
@@ -776,6 +814,7 @@ func validateLiteral(c *opContext, l ast.Value) {
 		for _, op := range c.ops {
 			v := op.Vars.Get(l.Name)
 			if v == nil {
+				c.countErr(l.Loc)
 				byOp := ""
 				if op.Name.Name != "" {
 					byOp = fmt.Sprintf(" by operation %q", op.Name.Name)
