@@ -332,6 +332,27 @@ func TestMaxDepthFragmentSpreads(t *testing.T) {
 			failure: true,
 		},
 		{
+			name: "fragmentChainSpreadShallowFirst",
+			query: `
+			fragment f1 on Character { friends { ...f2 } }
+			fragment f2 on Character { friends { ...f3 } }
+			fragment f3 on Character { friends { ...f4 } }
+			fragment f4 on Character { friends { name } }
+
+			query {
+				characters { # depth 1
+					...f4 # each fragment is first reached here, where it is shallow
+					...f3
+					...f2
+					...f1 # friends nest to depth 5, name to depth 6
+				}
+			}
+			`,
+			depth:          4,
+			failure:        true,
+			expectedErrors: []string{"MaxDepthExceeded"},
+		},
+		{
 			name: "spreadAtSameDepth",
 			query: `
 			fragment character on Character {
