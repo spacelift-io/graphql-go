@@ -28,6 +28,7 @@ type Request struct {
 	MaxSelections int
 
 	expanded int
+	argCosts map[*ast.Field]int
 }
 
 // DefaultMaxSelections bounds the number of selections processed while
@@ -53,10 +54,53 @@ func (r *Request) limit() int {
 }
 
 func (r *Request) countSelection() {
-	r.expanded++
+	r.count(1)
+}
+
+func (r *Request) count(n int) {
+	r.expanded += n
 	if r.expanded > r.limit() {
 		panic(selectionLimitPanic{})
 	}
+}
+
+// deserializeArgs counts the size of the arguments when a fragment repeats the field.
+// Each copy gets its own arguments because resolvers may modify them.
+func (r *Request) deserializeArgs(field *ast.Field) map[string]interface{} {
+	args := make(map[string]interface{})
+	if len(field.Arguments) == 0 {
+		return args
+	}
+	for _, arg := range field.Arguments {
+		args[arg.Name.Name] = arg.Value.Deserialize(r.Vars)
+	}
+	if r.argCosts == nil {
+		r.argCosts = make(map[*ast.Field]int)
+	}
+	cost, repeated := r.argCosts[field]
+	if repeated && cost == 0 {
+		cost = argCost(args)
+	}
+	r.argCosts[field] = cost
+	r.count(cost)
+	return args
+}
+
+func argCost(value interface{}) int {
+	cost := 1
+	switch value := value.(type) {
+	case map[string]interface{}:
+		for _, v := range value {
+			cost += argCost(v)
+		}
+	case []interface{}:
+		for _, v := range value {
+			cost += argCost(v)
+		}
+	case string:
+		cost += len(value) / 64
+	}
+	return cost
 }
 
 func (r *Request) AddError(err *errors.QueryError) {
@@ -171,7 +215,7 @@ func applySelectionSet(r *Request, s *resolvable.Schema, e *resolvable.Object, s
 			case "__type":
 				if r.AllowIntrospection {
 					p := packer.ValuePacker{ValueType: reflect.TypeOf("")}
-					v, err := p.Pack(field.Arguments.MustGet("name").Deserialize(r.Vars))
+					v, err := p.Pack(r.deserializeArgs(field)["name"])
 					if err != nil {
 						r.addSelectionError(err)
 						return nil
@@ -209,10 +253,7 @@ func applySelectionSet(r *Request, s *resolvable.Schema, e *resolvable.Object, s
 				var args map[string]interface{}
 				var packedArgs reflect.Value
 				if fe.ArgsPacker != nil {
-					args = make(map[string]interface{})
-					for _, arg := range field.Arguments {
-						args[arg.Name.Name] = arg.Value.Deserialize(r.Vars)
-					}
+					args = r.deserializeArgs(field)
 					var err error
 					packedArgs, err = fe.ArgsPacker.Pack(args)
 					if err != nil {

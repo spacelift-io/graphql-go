@@ -188,7 +188,8 @@ func OverlapValidationLimit(n int) SchemaOpt {
 var ErrTooManySelections = selected.ErrTooManySelections
 
 // MaxSelections specifies the maximum number of selections an operation may expand to
-// after fragment spreads are resolved. The default is 100000. Zero and negative values
+// after fragment spreads are resolved. When a fragment repeats a field, the size of the
+// field's arguments counts too. The default is 100000. Zero and negative values
 // select the default; use a very large value such as math.MaxInt for effectively no limit.
 func MaxSelections(n int) SchemaOpt {
 	return func(s *Schema) {

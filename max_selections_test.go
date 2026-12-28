@@ -97,3 +97,40 @@ func TestMaxSelectionsSubscription(t *testing.T) {
 		t.Fatalf("expected only the error that stopped the selection, got: %v", resp.Errors)
 	}
 }
+
+type listArgResolver struct{}
+
+func (*listArgResolver) Hello(struct{ List []int32 }) string { return "hi" }
+
+func TestMaxSelectionsCountsRepeatedArguments(t *testing.T) {
+	s := graphql.MustParseSchema("schema { query: Query } type Query { hello(list: [Int!]!): String! }", &listArgResolver{}, graphql.MaxSelections(1000))
+	vars := map[string]interface{}{"list": make([]interface{}, 200)}
+	for i := range vars["list"].([]interface{}) {
+		vars["list"].([]interface{})[i] = int32(1)
+	}
+	literal := "[" + strings.Repeat("1 ", 200) + "]"
+
+	for _, tc := range []struct {
+		name, operation, list string
+		chain                 int
+		exceeded              bool
+	}{
+		{name: "one copy", operation: "query", list: literal},
+		{name: "few copies", operation: "query", list: literal, chain: 2},
+		{name: "many copies", operation: "query", list: literal, chain: 3, exceeded: true},
+		{name: "many copies of a variable", operation: "query($list: [Int!]!)", list: "$list", chain: 3, exceeded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := s.Exec(context.Background(), fragmentChainQuery(tc.operation, "Query", "hello(list: "+tc.list+")", tc.chain), "", vars)
+			if !tc.exceeded {
+				if len(resp.Errors) != 0 {
+					t.Fatalf("unexpected errors: %v", resp.Errors)
+				}
+				return
+			}
+			if len(resp.Errors) != 1 || !errors.Is(resp.Errors[0], graphql.ErrTooManySelections) {
+				t.Fatalf("expected a selection limit error, got: %v", resp.Errors)
+			}
+		})
+	}
+}
