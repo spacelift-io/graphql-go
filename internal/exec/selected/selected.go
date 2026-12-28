@@ -29,6 +29,7 @@ type Request struct {
 
 	expanded int
 	argCosts map[*ast.Field]int
+	varCosts map[string]int
 }
 
 // DefaultMaxSelections bounds the number of selections processed while
@@ -64,7 +65,8 @@ func (r *Request) count(n int) {
 	}
 }
 
-// deserializeArgs counts the size of the arguments when a fragment repeats the field.
+// deserializeArgs counts the size of the arguments when a fragment repeats the field,
+// and the size of a variable each time it is used again.
 // Each copy gets its own arguments because resolvers may modify them.
 func (r *Request) deserializeArgs(field *ast.Field) map[string]interface{} {
 	args := make(map[string]interface{})
@@ -78,12 +80,39 @@ func (r *Request) deserializeArgs(field *ast.Field) map[string]interface{} {
 		r.argCosts = make(map[*ast.Field]int)
 	}
 	cost, repeated := r.argCosts[field]
-	if repeated && cost == 0 {
+	if !repeated {
+		for _, arg := range field.Arguments {
+			r.countReusedVariables(arg.Value)
+		}
+	} else if cost == 0 {
 		cost = argCost(args)
 	}
 	r.argCosts[field] = cost
 	r.count(cost)
 	return args
+}
+
+func (r *Request) countReusedVariables(value ast.Value) {
+	switch value := value.(type) {
+	case *ast.Variable:
+		cost, reused := r.varCosts[value.Name]
+		if reused && cost == 0 {
+			cost = argCost(r.Vars[value.Name])
+		}
+		if r.varCosts == nil {
+			r.varCosts = make(map[string]int)
+		}
+		r.varCosts[value.Name] = cost
+		r.count(cost)
+	case *ast.ListValue:
+		for _, v := range value.Values {
+			r.countReusedVariables(v)
+		}
+	case *ast.ObjectValue:
+		for _, f := range value.Fields {
+			r.countReusedVariables(f.Value)
+		}
+	}
 }
 
 func argCost(value interface{}) int {

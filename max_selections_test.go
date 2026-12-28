@@ -134,3 +134,43 @@ func TestMaxSelectionsCountsRepeatedArguments(t *testing.T) {
 		})
 	}
 }
+
+type variableArgResolver struct{ listArgResolver }
+
+func (*variableArgResolver) Find(struct{ Filter struct{ A, B []int32 } }) string { return "hi" }
+
+func TestMaxSelectionsCountsReusedVariables(t *testing.T) {
+	const sdl = `
+		schema { query: Query }
+		type Query { hello(list: [Int!]!): String! find(filter: Filter!): String! }
+		input Filter { a: [Int!]! b: [Int!]! }
+	`
+	s := graphql.MustParseSchema(sdl, &variableArgResolver{}, graphql.MaxSelections(1000))
+	list := make([]interface{}, 300)
+	for i := range list {
+		list[i] = int32(1)
+	}
+
+	for _, tc := range []struct {
+		name, selections string
+		exceeded         bool
+	}{
+		{name: "one use", selections: "a: hello(list: $list)"},
+		{name: "few uses", selections: "a: hello(list: $list) b: hello(list: $list)"},
+		{name: "many uses", selections: "a: hello(list: $list) b: hello(list: $list) c: hello(list: $list) d: hello(list: $list) e: hello(list: $list)", exceeded: true},
+		{name: "many uses inside input objects", selections: "a: find(filter: {a: $list, b: $list}) b: find(filter: {a: $list, b: $list}) c: hello(list: $list)", exceeded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := s.Exec(context.Background(), "query($list: [Int!]!) { "+tc.selections+" }", "", map[string]interface{}{"list": list})
+			if !tc.exceeded {
+				if len(resp.Errors) != 0 {
+					t.Fatalf("unexpected errors: %v", resp.Errors)
+				}
+				return
+			}
+			if len(resp.Errors) != 1 || !errors.Is(resp.Errors[0], graphql.ErrTooManySelections) {
+				t.Fatalf("expected a selection limit error, got: %v", resp.Errors)
+			}
+		})
+	}
+}
