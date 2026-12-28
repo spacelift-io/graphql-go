@@ -5298,6 +5298,11 @@ func TestMaxQueryLength(t *testing.T) {
 			}},
 		},
 	})
+
+	errs := withMaxQueryLen.Validate(`query { hero(episode: EMPIRE) { name } } #` + strings.Repeat("a", 50))
+	if len(errs) != 1 || errs[0].Message != "query length 92 exceeds the maximum allowed query length of 75 bytes" {
+		t.Fatalf("unexpected validation errors: %v", errs)
+	}
 }
 
 type largeIntegerResolver struct{}

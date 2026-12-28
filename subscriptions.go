@@ -30,6 +30,9 @@ func (s *Schema) Subscribe(ctx context.Context, queryString string, operationNam
 }
 
 func (s *Schema) subscribe(ctx context.Context, queryString string, operationName string, variables map[string]interface{}, res *resolvable.Schema) <-chan interface{} {
+	if err := s.checkQueryLength(queryString); err != nil {
+		return sendAndReturnClosed(&Response{Errors: []*qerrors.QueryError{err}})
+	}
 	doc, qErr := query.Parse(queryString)
 	if qErr != nil {
 		return sendAndReturnClosed(&Response{Errors: []*qerrors.QueryError{qErr}})
