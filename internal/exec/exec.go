@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/graph-gophers/graphql-go/ast"
@@ -19,12 +22,55 @@ import (
 )
 
 type Request struct {
+	introspectionSize int64 // first, so that atomic access is aligned on 32-bit platforms
+
 	selected.Request
 	Limiter                  chan struct{}
 	Tracer                   tracer.Tracer
 	Logger                   log.Logger
 	PanicHandler             errors.PanicHandler
 	SubscribeResolverTimeout time.Duration
+
+	// MaxIntrospectionFields caps the number of introspection fields in the response,
+	// where list items and repeated selections count too, and a long string or alias counts
+	// as several fields.
+	// Zero or a negative value means DefaultMaxIntrospectionFields.
+	MaxIntrospectionFields int
+}
+
+// DefaultMaxIntrospectionFields bounds the number of introspection fields in one response.
+const DefaultMaxIntrospectionFields = 300_000
+
+// ErrTooManyIntrospectionFields is wrapped by the error returned when the response
+// has more introspection fields than allowed.
+var ErrTooManyIntrospectionFields = stderrors.New("too many introspection fields")
+
+func (r *Request) introspectionLimit() int {
+	if r.MaxIntrospectionFields <= 0 {
+		return DefaultMaxIntrospectionFields
+	}
+	return r.MaxIntrospectionFields
+}
+
+func isIntrospectionType(name string) bool {
+	return strings.HasPrefix(name, "__") || name == "_Service"
+}
+
+func isIntrospectionField(f *selected.SchemaField) bool {
+	switch f.Name {
+	case "__schema", "__type", "_service":
+		return true
+	}
+	return isIntrospectionType(f.TypeName)
+}
+
+// countIntrospection reports whether the response stays within the limit.
+func (r *Request) countIntrospection(n int64) bool {
+	return atomic.AddInt64(&r.introspectionSize, n) <= int64(r.introspectionLimit())
+}
+
+func (r *Request) introspectionExceeded() bool {
+	return atomic.LoadInt64(&r.introspectionSize) > int64(r.introspectionLimit())
 }
 
 func (r *Request) handlePanic(ctx context.Context) {
@@ -73,6 +119,13 @@ func (r *Request) Execute(ctx context.Context, s *resolvable.Schema, op *ast.Ope
 		return nil, []*errors.QueryError{errors.Errorf("%s", err)}
 	}
 
+	if limit := r.introspectionLimit(); r.introspectionSize > int64(limit) {
+		return []byte("null"), append(r.Errs, &errors.QueryError{
+			Err:     ErrTooManyIntrospectionFields,
+			Message: fmt.Sprintf("introspection returns too many fields (limit %d)", limit),
+		})
+	}
+
 	return out.Bytes(), r.Errs
 }
 
@@ -97,10 +150,19 @@ func resolvedToNull(b *bytes.Buffer) bool {
 }
 
 func (r *Request) execSelections(ctx context.Context, sels []selected.Selection, path *pathSegment, s *resolvable.Schema, resolver reflect.Value, out *bytes.Buffer, serially bool) {
+	if r.introspectionExceeded() {
+		out.WriteString("null")
+		return
+	}
+
 	async := !serially && selected.HasAsyncSel(sels)
 
 	var fields []*fieldToExec
-	collectFieldsToResolve(sels, s, resolver, &fields, make(map[string]*fieldToExec))
+	introspected := collectFieldsToResolve(sels, s, resolver, &fields, make(map[string]*fieldToExec))
+	if introspected > 0 && !r.countIntrospection(introspected) {
+		out.WriteString("null")
+		return
+	}
 
 	if async {
 		var wg sync.WaitGroup
@@ -144,10 +206,15 @@ func (r *Request) execSelections(ctx context.Context, sels []selected.Selection,
 	out.WriteByte('}')
 }
 
-func collectFieldsToResolve(sels []selected.Selection, s *resolvable.Schema, resolver reflect.Value, fields *[]*fieldToExec, fieldByAlias map[string]*fieldToExec) {
+// collectFieldsToResolve returns how much its selections add to the introspection limit.
+func collectFieldsToResolve(sels []selected.Selection, s *resolvable.Schema, resolver reflect.Value, fields *[]*fieldToExec, fieldByAlias map[string]*fieldToExec) int64 {
+	introspected := int64(0)
 	for _, sel := range sels {
 		switch sel := sel.(type) {
 		case *selected.SchemaField:
+			if isIntrospectionField(sel) {
+				introspected += 1 + int64(len(sel.Alias)/64)
+			}
 			field, ok := fieldByAlias[sel.Alias]
 			if !ok { // validation already checked for conflict (TODO)
 				field = &fieldToExec{field: sel, resolver: resolver}
@@ -157,6 +224,9 @@ func collectFieldsToResolve(sels []selected.Selection, s *resolvable.Schema, res
 			field.sels = append(field.sels, sel.Sels...)
 
 		case *selected.TypenameField:
+			if isIntrospectionType(sel.Name) {
+				introspected += 1 + int64(len(sel.Alias)/64)
+			}
 			_, ok := fieldByAlias[sel.Alias]
 			if !ok {
 				res := reflect.ValueOf(typeOf(sel, resolver))
@@ -179,12 +249,13 @@ func collectFieldsToResolve(sels []selected.Selection, s *resolvable.Schema, res
 			if !out[1].Bool() {
 				continue
 			}
-			collectFieldsToResolve(sel.Sels, s, out[0], fields, fieldByAlias)
+			introspected += collectFieldsToResolve(sel.Sels, s, out[0], fields, fieldByAlias)
 
 		default:
 			panic("unreachable")
 		}
 	}
+	return introspected
 }
 
 func typeOf(tf *selected.TypenameField, resolver reflect.Value) string {
@@ -210,6 +281,14 @@ func execFieldSelection(ctx context.Context, r *Request, s *resolvable.Schema, f
 
 	if applyLimiter {
 		r.Limiter <- struct{}{}
+	}
+
+	if r.introspectionExceeded() {
+		if applyLimiter {
+			<-r.Limiter
+		}
+		f.out.WriteString("null")
+		return
 	}
 
 	var result reflect.Value
@@ -264,6 +343,20 @@ func execFieldSelection(ctx context.Context, r *Request, s *resolvable.Schema, f
 		r.AddError(err)
 		f.out.WriteString("null")
 		return
+	}
+
+	if isIntrospectionField(f.field) {
+		size := 0
+		switch v := reflect.Indirect(result); v.Kind() {
+		case reflect.String:
+			size = v.Len() / 64
+		case reflect.Slice:
+			size = v.Len()
+		}
+		if !r.countIntrospection(int64(size)) {
+			f.out.WriteString("null")
+			return
+		}
 	}
 
 	r.execSelectionSet(ctx, f.sels, f.field.Type, path, s, result, f.out)

@@ -87,6 +87,7 @@ type Schema struct {
 	maxSelectionSetSize      int
 	overlapPairLimit         int
 	maxSelections            int
+	maxIntrospectionFields   int
 	maxParallelism           int
 	maxParallelismFunc       func(ctx context.Context) int
 	rateLimiter              ratelimit.RateLimiter
@@ -195,6 +196,21 @@ var ErrTooManySelections = selected.ErrTooManySelections
 func MaxSelections(n int) SchemaOpt {
 	return func(s *Schema) {
 		s.maxSelections = n
+	}
+}
+
+// ErrTooManyIntrospectionFields is wrapped by the query error returned when a response has
+// more introspection fields than allowed by MaxIntrospectionFields. Use errors.Is to detect it.
+var ErrTooManyIntrospectionFields = exec.ErrTooManyIntrospectionFields
+
+// MaxIntrospectionFields specifies the maximum number of introspection fields in one response.
+// List items and repeated selections of a field count too, and every 64 bytes of a string or
+// an alias count as one more field. The default is 300000. Zero and negative values select the
+// default; use a very large value such as math.MaxInt for effectively no limit. ToJSON ignores
+// the limit.
+func MaxIntrospectionFields(n int) SchemaOpt {
+	return func(s *Schema) {
+		s.maxIntrospectionFields = n
 	}
 }
 
@@ -410,10 +426,11 @@ func (s *Schema) exec(ctx context.Context, queryString string, operationName str
 			AllowIntrospection: s.allowIntrospection == nil || s.allowIntrospection(ctx), // allow introspection by default, i.e. when allowIntrospection is nil
 			MaxSelections:      s.maxSelections,
 		},
-		Limiter:      make(chan struct{}, parallelism),
-		Tracer:       s.tracer,
-		Logger:       s.logger,
-		PanicHandler: s.panicHandler,
+		Limiter:                make(chan struct{}, parallelism),
+		Tracer:                 s.tracer,
+		Logger:                 s.logger,
+		PanicHandler:           s.panicHandler,
+		MaxIntrospectionFields: s.maxIntrospectionFields,
 	}
 	varTypes := make(map[string]*introspection.Type)
 	for _, v := range op.Vars {
