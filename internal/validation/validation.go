@@ -27,19 +27,25 @@ type fieldInfo struct {
 
 const maxValidationErrors = 100
 
+// DefaultOverlapPairLimit bounds overlap comparisons for an entire document.
+const DefaultOverlapPairLimit = 100_000
+
 type context struct {
-	schema              *ast.Schema
-	doc                 *ast.ExecutableDefinition
-	fragments           map[string]*ast.FragmentDefinition
-	errs                []*errors.QueryError
-	opErrs              map[*ast.OperationDefinition][]*errors.QueryError
-	usedVars            map[*ast.OperationDefinition]varSet
-	fieldMap            map[*ast.Field]fieldInfo
-	overlapValidated    map[selectionPair]struct{}
-	maxDepth            int
-	maxSelectionSetSize int
-	errCount            int
-	aborted             bool
+	schema               *ast.Schema
+	doc                  *ast.ExecutableDefinition
+	fragments            map[string]*ast.FragmentDefinition
+	errs                 []*errors.QueryError
+	opErrs               map[*ast.OperationDefinition][]*errors.QueryError
+	usedVars             map[*ast.OperationDefinition]varSet
+	fieldMap             map[*ast.Field]fieldInfo
+	overlapValidated     map[selectionPair]struct{}
+	subfields            map[*ast.Field]*subfieldIndex
+	maxDepth             int
+	maxSelectionSetSize  int
+	overlapPairLimit     int
+	overlapPairsObserved int
+	errCount             int
+	aborted              bool
 }
 
 func (c *context) addErr(loc errors.Location, rule string, format string, a ...interface{}) {
@@ -86,7 +92,10 @@ type opContext struct {
 	ops []*ast.OperationDefinition
 }
 
-func newContext(s *ast.Schema, doc *ast.ExecutableDefinition, maxDepth int, maxSelectionSetSize int) *context {
+func newContext(s *ast.Schema, doc *ast.ExecutableDefinition, maxDepth int, maxSelectionSetSize int, overlapPairLimit int) *context {
+	if overlapPairLimit <= 0 {
+		overlapPairLimit = DefaultOverlapPairLimit
+	}
 	fragments := make(map[string]*ast.FragmentDefinition, len(doc.Fragments))
 	for _, frag := range doc.Fragments {
 		if _, ok := fragments[frag.Name.Name]; !ok {
@@ -101,13 +110,15 @@ func newContext(s *ast.Schema, doc *ast.ExecutableDefinition, maxDepth int, maxS
 		usedVars:            make(map[*ast.OperationDefinition]varSet),
 		fieldMap:            make(map[*ast.Field]fieldInfo),
 		overlapValidated:    make(map[selectionPair]struct{}),
+		subfields:           make(map[*ast.Field]*subfieldIndex),
 		maxDepth:            maxDepth,
 		maxSelectionSetSize: maxSelectionSetSize,
+		overlapPairLimit:    overlapPairLimit,
 	}
 }
 
-func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string]interface{}, maxDepth int, maxSelectionSetSize int) (errs []*errors.QueryError) {
-	c := newContext(s, doc, maxDepth, maxSelectionSetSize)
+func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string]interface{}, maxDepth int, maxSelectionSetSize int, overlapPairLimit int) (errs []*errors.QueryError) {
+	c := newContext(s, doc, maxDepth, maxSelectionSetSize, overlapPairLimit)
 	defer func() {
 		if c.aborted {
 			recover()
@@ -356,9 +367,22 @@ func validateSelectionSet(c *opContext, sels []ast.Selection, t ast.NamedType) {
 		validateSelection(c, sel, t)
 	}
 
-	for i, a := range sels {
-		for _, b := range sels[i+1:] {
-			c.validateOverlap(a, b, nil, nil)
+	// Fields can only conflict when they share a response name, but a fragment can select any name.
+	fieldsByName := make(map[string][]ast.Selection)
+	var fragments []ast.Selection
+	for i, sel := range sels {
+		candidates := [][]ast.Selection{sels[:i]}
+		if f, ok := sel.(*ast.Field); ok {
+			name := f.Alias.Name
+			candidates = [][]ast.Selection{fieldsByName[name], fragments}
+			fieldsByName[name] = append(fieldsByName[name], sel)
+		} else {
+			fragments = append(fragments, sel)
+		}
+		for _, group := range candidates {
+			for _, other := range group {
+				c.validateOverlap(other, sel, nil, nil)
+			}
 		}
 	}
 }
@@ -573,6 +597,9 @@ func detectFragmentCycleSel(c *context, sel ast.Selection, fragVisited map[*ast.
 }
 
 func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[]errors.Location) {
+	// Cached and identical pairs still cost work and can be revisited many times.
+	c.countOverlapPair(a)
+
 	if a == b {
 		return
 	}
@@ -635,6 +662,23 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 	}
 }
 
+func (c *context) countOverlapPair(sel ast.Selection) {
+	if c.overlapPairsObserved < c.overlapPairLimit {
+		c.overlapPairsObserved++
+		return
+	}
+	var loc errors.Location
+	switch sel := sel.(type) {
+	case *ast.Field:
+		loc = sel.Alias.Loc
+	case *ast.InlineFragment:
+		loc = sel.Loc
+	case *ast.FragmentSpread:
+		loc = sel.Loc
+	}
+	c.abort(loc, "OverlapValidationLimitExceeded", fmt.Sprintf("Overlapping field validation aborted after examining %d pairs (limit %d). Consider restructuring the query or increasing the limit.", c.overlapPairsObserved, c.overlapPairLimit))
+}
+
 func (c *context) validateFieldOverlap(a, b *ast.Field) ([]string, []errors.Location) {
 	if a.Alias.Name != b.Alias.Name {
 		return nil, nil
@@ -660,14 +704,50 @@ func (c *context) validateFieldOverlap(a, b *ast.Field) ([]string, []errors.Loca
 		}
 	}
 
+	if len(a.SelectionSet) == 0 || len(b.SelectionSet) == 0 {
+		return nil, nil
+	}
+
 	var reasons []string
 	var locs []errors.Location
+	bIndex := c.indexSubfields(b)
 	for _, a2 := range a.SelectionSet {
-		for _, b2 := range b.SelectionSet {
-			c.validateOverlap(a2, b2, &reasons, &locs)
+		candidates := [][]ast.Selection{b.SelectionSet}
+		if f, ok := a2.(*ast.Field); ok {
+			candidates = [][]ast.Selection{bIndex.byName[f.Alias.Name], bIndex.fragments}
+		}
+		if len(candidates[0]) == 0 && len(candidates[len(candidates)-1]) == 0 {
+			c.countOverlapPair(a2)
+		}
+		for _, group := range candidates {
+			for _, b2 := range group {
+				c.validateOverlap(a2, b2, &reasons, &locs)
+			}
 		}
 	}
 	return reasons, locs
+}
+
+// subfieldIndex groups the selections of a field by response name.
+type subfieldIndex struct {
+	byName    map[string][]ast.Selection
+	fragments []ast.Selection
+}
+
+func (c *context) indexSubfields(field *ast.Field) *subfieldIndex {
+	if index, ok := c.subfields[field]; ok {
+		return index
+	}
+	index := &subfieldIndex{byName: make(map[string][]ast.Selection)}
+	for _, sel := range field.SelectionSet {
+		if f, ok := sel.(*ast.Field); ok {
+			index.byName[f.Alias.Name] = append(index.byName[f.Alias.Name], sel)
+		} else {
+			index.fragments = append(index.fragments, sel)
+		}
+	}
+	c.subfields[field] = index
+	return index
 }
 
 func argumentsConflict(a, b ast.ArgumentList) bool {
