@@ -26,7 +26,11 @@ func (r *Request) Subscribe(ctx context.Context, s *resolvable.Schema, op *ast.O
 	func() {
 		defer r.handlePanic(ctx)
 
-		sels := selected.ApplyOperation(&r.Request, s, op)
+		sels, applyErr := selected.ApplyOperation(&r.Request, s, op)
+		if applyErr != nil {
+			r.Request.Errs = []*errors.QueryError{applyErr}
+			return
+		}
 		var fields []*fieldToExec
 		collectFieldsToResolve(sels, s, s.SubscriptionResolver, &fields, make(map[string]*fieldToExec))
 
@@ -115,9 +119,10 @@ func (r *Request) Subscribe(ctx context.Context, s *resolvable.Schema, op *ast.O
 
 				subR := &Request{
 					Request: selected.Request{
-						Doc:    r.Request.Doc,
-						Vars:   r.Request.Vars,
-						Schema: r.Request.Schema,
+						Doc:           r.Request.Doc,
+						Vars:          r.Request.Vars,
+						Schema:        r.Request.Schema,
+						MaxSelections: r.Request.MaxSelections,
 					},
 					Limiter: r.Limiter,
 					Tracer:  r.Tracer,

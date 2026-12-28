@@ -2,6 +2,7 @@ package selected
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"reflect"
 	"sync"
@@ -21,6 +22,41 @@ type Request struct {
 	Mu                 sync.Mutex
 	Errs               []*errors.QueryError
 	AllowIntrospection bool
+
+	// MaxSelections caps the number of selections processed while flattening
+	// the operation. Zero or a negative value means DefaultMaxSelections.
+	MaxSelections int
+
+	expanded int
+}
+
+// DefaultMaxSelections bounds the number of selections processed while
+// flattening one operation.
+const DefaultMaxSelections = 100_000
+
+// ErrTooManySelections is wrapped by the error returned when an operation
+// expands to more selections than allowed.
+var ErrTooManySelections = stderrors.New("too many selections")
+
+// maxSelectionErrors matches upstream's limit on variable validation errors.
+const maxSelectionErrors = 20
+
+type selectionLimitPanic struct{}
+
+type selectionErrorLimitPanic struct{}
+
+func (r *Request) limit() int {
+	if r.MaxSelections <= 0 {
+		return DefaultMaxSelections
+	}
+	return r.MaxSelections
+}
+
+func (r *Request) countSelection() {
+	r.expanded++
+	if r.expanded > r.limit() {
+		panic(selectionLimitPanic{})
+	}
 }
 
 func (r *Request) AddError(err *errors.QueryError) {
@@ -29,7 +65,29 @@ func (r *Request) AddError(err *errors.QueryError) {
 	r.Mu.Unlock()
 }
 
-func ApplyOperation(r *Request, s *resolvable.Schema, op *ast.OperationDefinition) []Selection {
+func (r *Request) addSelectionError(err error) {
+	if len(r.Errs) >= maxSelectionErrors {
+		panic(selectionErrorLimitPanic{})
+	}
+	r.AddError(errors.Errorf("%s", err))
+}
+
+func ApplyOperation(r *Request, s *resolvable.Schema, op *ast.OperationDefinition) (sels []Selection, err *errors.QueryError) {
+	defer func() {
+		switch v := recover().(type) {
+		case nil:
+		case selectionLimitPanic:
+			sels, err = nil, &errors.QueryError{
+				Err:     ErrTooManySelections,
+				Message: fmt.Sprintf("query expands to too many selections (limit %d)", r.limit()),
+			}
+		case selectionErrorLimitPanic:
+			sels, err = nil, errors.Errorf("%s (stopped after %d errors)", r.Errs[0].Message, maxSelectionErrors)
+			err.Err = r.Errs[0].Err
+		default:
+			panic(v)
+		}
+	}()
 	var obj *resolvable.Object
 	switch op.Type {
 	case query.Query:
@@ -39,7 +97,7 @@ func ApplyOperation(r *Request, s *resolvable.Schema, op *ast.OperationDefinitio
 	case query.Subscription:
 		obj = s.Subscription.(*resolvable.Object)
 	}
-	return applySelectionSet(r, s, obj, op.Selections)
+	return applySelectionSet(r, s, obj, op.Selections), nil
 }
 
 type Selection interface {
@@ -82,6 +140,7 @@ func (*TypenameField) isSelection() {}
 
 func applySelectionSet(r *Request, s *resolvable.Schema, e *resolvable.Object, sels []ast.Selection) (flattenedSels []Selection) {
 	for _, sel := range sels {
+		r.countSelection()
 		switch sel := sel.(type) {
 		case *ast.Field:
 			field := sel
@@ -114,7 +173,7 @@ func applySelectionSet(r *Request, s *resolvable.Schema, e *resolvable.Object, s
 					p := packer.ValuePacker{ValueType: reflect.TypeOf("")}
 					v, err := p.Pack(field.Arguments.MustGet("name").Deserialize(r.Vars))
 					if err != nil {
-						r.AddError(errors.Errorf("%s", err))
+						r.addSelectionError(err)
 						return nil
 					}
 
@@ -157,7 +216,7 @@ func applySelectionSet(r *Request, s *resolvable.Schema, e *resolvable.Object, s
 					var err error
 					packedArgs, err = fe.ArgsPacker.Pack(args)
 					if err != nil {
-						r.AddError(errors.Errorf("%s", err))
+						r.addSelectionError(err)
 						return
 					}
 				}
@@ -248,6 +307,7 @@ func applyInterfaceFragment(r *Request, s *resolvable.Schema, e *resolvable.Obje
 		case *ast.InlineFragment:
 			if sel.On.Name != e.Name {
 				if _, ok := e.Interfaces[sel.On.Name]; !ok {
+					r.countSelection()
 					continue
 				}
 			}
@@ -256,6 +316,7 @@ func applyInterfaceFragment(r *Request, s *resolvable.Schema, e *resolvable.Obje
 			f := &r.Doc.Fragments.Get(sel.Name.Name).Fragment
 			if f.On.Name != e.Name {
 				if _, ok := e.Interfaces[f.On.Name]; !ok {
+					r.countSelection()
 					continue
 				}
 			}
@@ -283,7 +344,7 @@ func skipByDirective(r *Request, directives ast.DirectiveList) bool {
 		p := packer.ValuePacker{ValueType: reflect.TypeOf(false)}
 		v, err := p.Pack(d.Arguments.MustGet("if").Deserialize(r.Vars))
 		if err != nil {
-			r.AddError(errors.Errorf("%s", err))
+			r.addSelectionError(err)
 		}
 		if err == nil && v.Bool() {
 			return true
@@ -294,7 +355,7 @@ func skipByDirective(r *Request, directives ast.DirectiveList) bool {
 		p := packer.ValuePacker{ValueType: reflect.TypeOf(false)}
 		v, err := p.Pack(d.Arguments.MustGet("if").Deserialize(r.Vars))
 		if err != nil {
-			r.AddError(errors.Errorf("%s", err))
+			r.addSelectionError(err)
 		}
 		if err == nil && !v.Bool() {
 			return true
