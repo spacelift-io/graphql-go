@@ -3,15 +3,19 @@ package common
 import (
 	"bytes"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"text/scanner"
+	"unicode"
 
 	"github.com/graph-gophers/graphql-go/ast"
 	"github.com/graph-gophers/graphql-go/errors"
 )
 
 type syntaxError string
+
+var numericLiteralPattern = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$`)
 
 type Lexer struct {
 	sc                    *scanner.Scanner
@@ -145,6 +149,25 @@ func (l *Lexer) ConsumeKeyword(keyword string) {
 func (l *Lexer) ConsumeLiteral() *ast.PrimitiveValue {
 	lit := &ast.PrimitiveValue{Type: l.next, Text: l.sc.TokenText()}
 	l.ConsumeWhitespace()
+	return lit
+}
+
+func (l *Lexer) consumeNumber(negative bool) *ast.PrimitiveValue {
+	if l.next != scanner.Int && l.next != scanner.Float {
+		l.SyntaxError("expected number")
+	}
+	text := l.sc.TokenText()
+	if negative {
+		text = "-" + text
+	}
+	if next := l.sc.Peek(); !numericLiteralPattern.MatchString(text) || next == '.' || next == '_' || unicode.IsLetter(next) {
+		l.SyntaxError("invalid numeric literal")
+	}
+	if _, err := strconv.ParseFloat(text, 64); err != nil {
+		l.SyntaxError("numeric literal out of range")
+	}
+	lit := l.ConsumeLiteral()
+	lit.Text = text
 	return lit
 }
 

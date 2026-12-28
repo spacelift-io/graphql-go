@@ -132,3 +132,27 @@ func TestMultilineString(t *testing.T) {
 		})
 	}
 }
+
+func TestParseLiteralNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		valid bool
+	}{
+		{"0", true}, {"-0", true}, {"0.123", true}, {"1e3", true}, {"-1.5e2", true},
+		{"9223372036854775807", true}, {"-9223372036854775808", true}, {"1.7976931348623157e308", true},
+		{"0x10", false}, {"0b11", false}, {"0o17", false}, {"1_0", false}, {"0x1p2", false}, {"01", false}, {"1.", false},
+		{"9223372036854775808", true}, {"-9223372036854775809", true}, {"1e999", false}, {"-true", false}, {`-"text"`, false}, {"-]", false},
+		{"- 1", false}, {"-,1", false}, {"-#\n1", false}, {"1true", false}, {"1.2false", false}, {"1_", false}, {"1.2.3", false}, {"[1,-2 3.5]", true},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			lex := common.NewLexer(tc.input, false)
+			err := lex.CatchSyntaxError(func() {
+				lex.ConsumeWhitespace()
+				common.ParseLiteral(lex, false)
+			})
+			if (err == nil) != tc.valid {
+				t.Fatalf("valid: %t, got error: %v", tc.valid, err)
+			}
+		})
+	}
+}

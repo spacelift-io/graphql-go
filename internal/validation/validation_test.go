@@ -22,6 +22,8 @@ type Test struct {
 	Query  string
 	Vars   map[string]interface{}
 	Errors []*errors.QueryError
+
+	ExpectedParseError string
 }
 
 func TestValidate(t *testing.T) {
@@ -50,6 +52,12 @@ func TestValidate(t *testing.T) {
 	for _, test := range testData.Tests {
 		t.Run(test.Name, func(t *testing.T) {
 			d, err := query.Parse(test.Query)
+			if test.ExpectedParseError != "" {
+				if err == nil || err.Message != test.ExpectedParseError {
+					t.Fatalf("expected parse error %q, got %v", test.ExpectedParseError, err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

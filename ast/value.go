@@ -1,6 +1,7 @@
 package ast
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"text/scanner"
@@ -31,11 +32,13 @@ type PrimitiveValue struct {
 func (val *PrimitiveValue) Deserialize(vars map[string]interface{}) interface{} {
 	switch val.Type {
 	case scanner.Int:
-		value, err := strconv.ParseInt(val.Text, 10, 32)
-		if err != nil {
-			panic(err)
+		if value, err := strconv.ParseInt(val.Text, 10, 64); err == nil {
+			if value < math.MinInt32 || value > math.MaxInt32 {
+				return value
+			}
+			return int32(value)
 		}
-		return int32(value)
+		fallthrough
 
 	case scanner.Float:
 		value, err := strconv.ParseFloat(val.Text, 64)
